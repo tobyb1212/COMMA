@@ -43,22 +43,6 @@ for name, adata in [("Vascular", vascular_adata), ("VSMC", vsmc_adata)]:
     adata._inplace_subset_var(keep)
     adata.var_names = ids[keep]
 
-# Convery ATAC Genes to Ensembl IDs
-genes48 = {}
-with gzip.open(gtf48, "rt") as f:
-    for line in f:
-        if line.startswith("#") or line.split("\t")[2] != "gene": continue
-        attrs = dict(re.findall(r'(\w+) "([^"]+)"', line.split("\t")[8]))
-        genes48.setdefault(attrs["gene_name"], set()).add(attrs["gene_id"].split(".")[0])
-
-gene_map48 = {k: next(iter(v)) for k, v in genes48.items() if len(v) == 1}
-ids = pd.Index([x.split(".")[0] if x.startswith("ENSG") else gene_map48.get(x, x) for x in atac_adata.var_names])
-keep = ids.isin(valid_ids) & ~ids.duplicated(keep=False)
-print(f"ATAC: keeping {keep.sum()}/{len(keep)} genes, dropping {(~keep).sum()}")
-print("Unmapped:", atac_adata.var_names[~keep][:20].tolist())
-atac_adata._inplace_subset_var(keep)
-atac_adata.var_names = ids[keep]
-
 SEX_MAP = {"Male": "PATO:0000384", "Female": "PATO:0000383"}
 SUSPENSION_MAP = {"Nuclei": "nucleus", "Cells": "cell", "CD45+ cells": "cell", "CD45- cells": "cell"}
 REGION_MAP = {"Apex": "UBERON:0002084", "LV": "UBERON:0002084", "LA": "UBERON:0002079", "RA": "UBERON:0002078", "Septum": "UBERON:0002094", "RV": "UBERON:0002080", "SAN": "UBERON:0002351", "AVN": "UBERON:0002352"}
@@ -115,6 +99,17 @@ for adata, title, modality in adatas:
     adata.var = adata.var[[]].copy()
     adata.var['feature_is_filtered'] = False
 
+# Replace ATAC gene activity with matched RNA expression and raw counts
+cells = atac_adata.obs_names.str.replace(r"^[^_]+_", "", regex=True).str.replace("#", "_").str.replace(r"-1$", "", regex=True)
+mask = cells.isin(vascular_adata.obs_names)
+print(f"ATAC: matching {mask.sum()}/{atac_adata.n_obs} cells")
+atac_adata = atac_adata[mask].copy()
+rna_sub = vascular_adata[cells[mask]].copy()
+atac_adata = sc.AnnData(X=rna_sub.X.copy(), obs=atac_adata.obs.copy(), var=rna_sub.var.copy(), obsm=dict(atac_adata.obsm), uns=atac_adata.uns.copy())
+raw = rna_sub.raw.to_adata()
+raw.obs_names = atac_adata.obs_names.copy()
+atac_adata.raw = raw
+
 # Change Colours to Match Manuscript
 col = 'vascular_cell_type'
 vascular_adata.obs[col] = vascular_adata.obs[col].astype('category')
@@ -146,6 +141,7 @@ meta = atac_adata.obs[["Study"]].copy()
 meta["cell_id"] = atac_adata.obs_names
 meta[["Sample", "barcode"]] = meta["cell_id"].str.rsplit("#", n=1, expand=True).to_numpy()
 
+outputs = []
 for (study, sample), cells in meta.groupby(["Study", "Sample"]):
     directory = base / study_dirs[study] / sample
     paths = [
@@ -167,12 +163,13 @@ for (study, sample), cells in meta.groupby(["Study", "Sample"]):
             if len(fields) >= 4 and fields[3] in barcodes:
                 fields[3] = barcodes[fields[3]]
                 _ = fout.write("\t".join(fields) + "\n")
+    outputs.append(output)
     print(f"Saved: {output}")
 
 # Concatenate Fragment Files
 fragments = "/COMMA/results/data_submission/final/COMMA.fragments.tsv"
 with open(fragments, "wb") as fout:
-    for path in sorted(outdir.glob("*.fragments.tsv")):
+    for path in sorted(set(outputs)):
         with open(path, "rb") as fin:
             shutil.copyfileobj(fin, fout)
 
